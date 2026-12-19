@@ -1,13 +1,26 @@
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { z } from 'zod';
 
-const forecastSchema = z.object({
+const daySchema = z.object({
   date: z.string(),
   maxTemp: z.number(),
   minTemp: z.number(),
   precipitationChance: z.number(),
-  condition: z.string(),
+});
+
+const forecastSchema = z.object({
   location: z.string(),
+  currentCondition: z.string(),
+  days: z.array(daySchema),
+});
+
+const weatherSchema = z.object({
+  current: z.object({ weathercode: z.number() }),
+  hourly: z.object({
+    time: z.array(z.string()).min(1),
+    temperature_2m: z.array(z.number()),
+    precipitation_probability: z.array(z.number()),
+  }),
 });
 
 function getWeatherCondition(code: number): string {
@@ -56,30 +69,33 @@ const fetchWeather = createStep({
 
     const { latitude, longitude, name } = geocodingData.results[0];
 
-    const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=precipitation,weathercode&timezone=auto,&hourly=precipitation_probability,temperature_2m`;
+    const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=precipitation,weathercode&timezone=auto&hourly=precipitation_probability,temperature_2m`;
     const response = await fetch(weatherUrl);
-    const data = (await response.json()) as {
-      current: {
-        time: string;
-        precipitation: number;
-        weathercode: number;
-      };
-      hourly: {
-        precipitation_probability: number[];
-        temperature_2m: number[];
-      };
-    };
+    const { current, hourly } = weatherSchema.parse(await response.json());
+    const days = new Map<string, z.infer<typeof daySchema>>();
+    for (const [index, time] of hourly.time.entries()) {
+      // Open-Meteo returns local timestamps for timezone=auto.
+      const date = time.slice(0, 10);
+      const temp = hourly.temperature_2m[index];
+      const chance = hourly.precipitation_probability[index];
+      if (temp === undefined || chance === undefined) {
+        throw new Error(`Missing hourly forecast for ${time}`);
+      }
+      const day = days.get(date);
+      if (day) {
+        day.minTemp = Math.min(day.minTemp, temp);
+        day.maxTemp = Math.max(day.maxTemp, temp);
+        day.precipitationChance = Math.max(day.precipitationChance, chance);
+      } else {
+        days.set(date, { date, minTemp: temp, maxTemp: temp, precipitationChance: chance });
+      }
+    }
 
-    const forecast = {
-      date: new Date().toISOString(),
-      maxTemp: Math.max(...data.hourly.temperature_2m),
-      minTemp: Math.min(...data.hourly.temperature_2m),
-      condition: getWeatherCondition(data.current.weathercode),
-      precipitationChance: data.hourly.precipitation_probability.reduce((acc, curr) => Math.max(acc, curr), 0),
+    return {
       location: name,
+      currentCondition: getWeatherCondition(current.weathercode),
+      days: Array.from(days.values()),
     };
-
-    return forecast;
   },
 });
 
